@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Name=Capture
+GenericName=Screenshot & Screen Recorder
+Comment=Wayland screenshot, annotation, and hardware screen recorder for Lerp OS
+Exec=lerp-capture %F
+Icon=applets-screenshooter
+Terminal=false
+Categories=Graphics;AudioVideo;Utility;
+Keywords=screenshot;capture;annotate;record;screen;video;wayland;
+StartupNotify=true
+StartupWMClass=org.lerp.Capture
+Actions=CaptureRegion;CaptureFull;RecordScreen;
+
+[Desktop Action CaptureRegion]
+Name=Capture Region
+Exec=lerp-capture --region
+
+[Desktop Action CaptureFull]
+Name=Capture Full Screen
+Exec=lerp-capture --full
+
+[Desktop Action RecordScreen]
+Name=Screen Recorder
+Exec=lerp-capture --record
