@@ -7,14 +7,13 @@
 #include "CaptureCore.h"
 #include "CaptureOverlayCanvas.hpp"
 #include "lerp/kit/AppEntry.hpp"
+#include "lerp/kit/AppSettings.hpp"
 #include "lerp/kit/LerpKit.hpp"
 
 #include <QDateTime>
 #include <QDir>
-#include <QFile>
 #include <QFileInfo>
 #include <QImage>
-#include <QJsonDocument>
 #include <QJsonObject>
 #include <QPointer>
 #include <QProcess>
@@ -240,16 +239,10 @@ private:
     }
   }
 
-  static QString prefsPath() {
-    const QString cfgDir = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
-    return (cfgDir.isEmpty() ? (QDir::homePath() + QStringLiteral("/.config")) : cfgDir) +
-           QStringLiteral("/lerp/capture.json");
-  }
-
   void loadPrefs() {
-    QFile f(prefsPath());
-    if (!f.open(QIODevice::ReadOnly)) return;
-    const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+    lerp::kit::AppSettings prefs(QStringLiteral("capture"));
+    const QJsonObject o = prefs.root();
+    if (o.isEmpty()) return;
     m_saveTarget = static_cast<SaveTarget>(std::clamp(o.value(QStringLiteral("saveTarget")).toInt(0), 0, 3));
     m_timerSec = o.value(QStringLiteral("timerSec")).toInt(0);
     m_includeCursor = o.value(QStringLiteral("includeCursor")).toBool(false);
@@ -270,8 +263,6 @@ private:
   }
 
   void savePrefs() const {
-    const QString p = prefsPath();
-    QDir().mkpath(QFileInfo(p).absolutePath());
     QJsonObject o;
     o.insert(QStringLiteral("saveTarget"), static_cast<int>(m_saveTarget));
     o.insert(QStringLiteral("timerSec"), m_timerSec);
@@ -292,10 +283,9 @@ private:
       sr.insert(QStringLiteral("h"), r.height());
       o.insert(QStringLiteral("selection"), sr);
     }
-    QFile f(p);
-    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-      f.write(QJsonDocument(o).toJson(QJsonDocument::Indented));
-    }
+    lerp::kit::AppSettings prefs(QStringLiteral("capture"));
+    prefs.setRoot(o);
+    (void)prefs.flush();
   }
 
   void buildOverlayUi() {
