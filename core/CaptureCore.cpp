@@ -34,7 +34,7 @@
 #include <thread>
 #include <unistd.h>
 
-namespace lerpos::capture {
+namespace lerp::capture {
 
 namespace {
 
@@ -1395,15 +1395,20 @@ bool ScreenRecorder::start(const RecordOptions& opts, std::string* errorOut) {
 
   // Primary engine: gpu-screen-recorder (zero-copy Wayland GPU encoding + multi-track audio + cursor toggle)
   const std::string gsr = WaylandCapture::findExecutable("gpu-screen-recorder");
+  std::string gsrErr;
   if (!gsr.empty()) {
     int errFd = -1;
     pid_t pid = spawnRecorder(gsr, buildGsrArgs(opts, rawPath), errFd);
-    if (pid <= 0) {
-      if (errorOut) *errorOut = "Failed to launch gpu-screen-recorder";
-      return false;
-    }
-    std::string gsrErr;
-    if (!checkStartup(pid, errFd, 350, gsrErr)) {
+    if (pid > 0) {
+      if (checkStartup(pid, errFd, 350, gsrErr)) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_pid = pid;
+        m_convertToGif = convertToGif;
+        m_rawRecordPath = rawPath;
+        m_finalOutputPath = finalPath;
+        m_engineLabel = "Wayland · gpu-screen-recorder (" + gsrCodecName(opts.codec) + ")";
+        return true;
+      }
       // If HEVC/AV1 failed to initialize on current GPU, retry once with H.264 (+ CPU fallback enabled)
       if (opts.codec == RecordCodec::HevcNvenc || opts.codec == RecordCodec::Av1Nvenc) {
         RecordOptions fallbackOpts = opts;
@@ -1422,25 +1427,19 @@ bool ScreenRecorder::start(const RecordOptions& opts, std::string* errorOut) {
         }
         if (!fbErr.empty()) gsrErr = fbErr;
       }
-      if (errorOut) {
-        *errorOut = gsrErr.empty() ? "gpu-screen-recorder failed to initialize" : gsrErr;
-      }
-      return false;
+    } else {
+      gsrErr = "Failed to launch gpu-screen-recorder";
     }
-
-    std::lock_guard<std::mutex> lk(m_mutex);
-    m_pid = pid;
-    m_convertToGif = convertToGif;
-    m_rawRecordPath = rawPath;
-    m_finalOutputPath = finalPath;
-    m_engineLabel = "Wayland · gpu-screen-recorder (" + gsrCodecName(opts.codec) + ")";
-    return true;
   }
 
-  // Fallback engine: wf-recorder (only when gpu-screen-recorder is not installed)
+  // Fallback engine: wf-recorder (used when gpu-screen-recorder is unavailable or fails to start)
   const std::string wf = WaylandCapture::findExecutable("wf-recorder");
   if (wf.empty()) {
-    if (errorOut) *errorOut = "Neither gpu-screen-recorder nor wf-recorder found in PATH";
+    if (errorOut) {
+      *errorOut = !gsrErr.empty()
+          ? gsrErr
+          : "Neither gpu-screen-recorder nor wf-recorder found in PATH";
+    }
     return false;
   }
 
@@ -1594,4 +1593,4 @@ std::uint64_t ScreenRecorder::currentFileSizeBytes() const {
   return ec ? 0 : static_cast<std::uint64_t>(sz);
 }
 
-} // namespace lerpos::capture
+} // namespace lerp::capture

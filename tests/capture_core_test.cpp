@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-using namespace lerpos::capture;
+using namespace lerp::capture;
 
 namespace {
 

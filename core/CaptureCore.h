@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-namespace lerpos::capture {
+namespace lerp::capture {
 
 struct MonitorInfo {
   std::string name;
@@ -223,4 +223,4 @@ private:
   std::string m_engineLabel;
 };
 
-} // namespace lerpos::capture
+} // namespace lerp::capture

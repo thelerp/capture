@@ -18,15 +18,18 @@ lerpkit_add_app(capture
   DESKTOP_FILES desktop/org.lerp.Capture.desktop
 )
 
-target_sources(lerpkit-capture PRIVATE
+set(CAPTURE_APP_SOURCES
+  src/CaptureApp.hpp
+  src/CaptureOverlayUi.cpp
+  src/CaptureRecordingPill.cpp
+  src/CaptureAnnotationWindow.cpp
   src/CaptureOverlayCanvas.cpp
   src/AnnotationEditorCanvas.cpp
 )
+
+target_sources(lerpkit-capture PRIVATE ${CAPTURE_APP_SOURCES})
 if(TARGET lerp-capture-compiled)
-  target_sources(lerp-capture-compiled PRIVATE
-    src/CaptureOverlayCanvas.cpp
-    src/AnnotationEditorCanvas.cpp
-  )
+  target_sources(lerp-capture-compiled PRIVATE ${CAPTURE_APP_SOURCES})
 endif()
 
 enable_testing()
