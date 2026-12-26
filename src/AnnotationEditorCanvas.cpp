@@ -16,7 +16,7 @@
 
 using namespace lerp::kit;
 
-namespace lerpos::capture {
+namespace lerp::capture {
 
 AnnotationEditorCanvas::AnnotationEditorCanvas(QQuickItem* parent)
     : QQuickPaintedItem(parent) {
@@ -576,4 +576,4 @@ void AnnotationEditorCanvas::notifyStateChanged() {
   if (m_onStateChanged) m_onStateChanged();
 }
 
-} // namespace lerpos::capture
+} // namespace lerp::capture

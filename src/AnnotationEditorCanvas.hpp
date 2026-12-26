@@ -16,7 +16,7 @@ class QHoverEvent;
 class QMouseEvent;
 class QPainter;
 
-namespace lerpos::capture {
+namespace lerp::capture {
 
 // Pure C++23 interactive HiDPI canvas for AnnotationDocument editing.
 // Supports Select/Move, Crop, Arrow, Rect, Ellipse, Pen, Highlighter, Text, Counter,
@@ -114,4 +114,4 @@ private:
   std::function<void(const QString&, std::function<void(const QString&)>)> m_onRequestText;
 };
 
-} // namespace lerpos::capture
+} // namespace lerp::capture
