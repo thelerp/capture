@@ -1,12 +1,14 @@
 #include "CaptureOverlayCanvas.hpp"
 
+#include "lerp/kit/ShellControls.hpp"
+#include <lerp/kit/UI.hpp>
+
 #include <QCursor>
 #include <QFont>
 #include <QFontMetricsF>
 #include <QHoverEvent>
 #include <QMouseEvent>
 #include <QPainter>
-#include <QPainterPath>
 #include <QPen>
 #include <QQuickWindow>
 
@@ -15,7 +17,7 @@
 
 using namespace lerp::kit;
 
-namespace lerpos::capture {
+namespace lerp::capture {
 
 QString modeLabel(CaptureMode m) {
   switch (m) {
@@ -48,7 +50,157 @@ QRectF snapPhysRect(const QRectF& r, qreal dpr) noexcept {
   return QRectF(x0, y0, std::max<qreal>(0.0, x1 - x0), std::max<qreal>(0.0, y1 - y0));
 }
 
-// ModeGlyphButton
+namespace {
+
+QColor lerpColor(const QColor& a, const QColor& b, qreal t) {
+  const qreal u = std::clamp<qreal>(t, 0.0, 1.0);
+  return QColor::fromRgbF(a.redF() + (b.redF() - a.redF()) * u,
+                          a.greenF() + (b.greenF() - a.greenF()) * u,
+                          a.blueF() + (b.blueF() - a.blueF()) * u,
+                          a.alphaF() + (b.alphaF() - a.alphaF()) * u);
+}
+
+FlexItem* makeRectLayer(QQuickItem* parent, qreal z) {
+  return ui::HStack(parent).z(z).visible(false).get();
+}
+
+} // namespace
+
+// Small painted badge strictly for the countdown circle + progress arc (88x88 px).
+class CaptureOverlayCanvas::CountdownBadge final : public QQuickPaintedItem {
+public:
+  explicit CountdownBadge(QQuickItem* parent = nullptr) : QQuickPaintedItem(parent) {
+    setAntialiasing(true);
+    setRenderTarget(QQuickPaintedItem::Image);
+    setFillColor(Qt::transparent);
+    setSize(QSizeF(kCountdownDiameter, kCountdownDiameter));
+    setZ(10.0);
+    setVisible(false);
+  }
+
+  void setState(int sec, qreal ringT, bool recording) {
+    m_sec = sec;
+    m_ringT = ringT;
+    m_recording = recording;
+    update();
+  }
+
+  void paint(QPainter* p) override {
+    if (!p || m_sec <= 0) return;
+    p->setRenderHint(QPainter::Antialiasing, true);
+    const QRectF circle(0.0, 0.0, width(), height());
+    QColor bg = resolveColor(ColorRole::PopoverBg);
+    bg.setAlpha(232);
+    p->setPen(Qt::NoPen);
+    p->setBrush(bg);
+    p->drawEllipse(circle);
+
+    const QRectF ringRect = circle.adjusted(4.0, 4.0, -4.0, -4.0);
+    QColor track = resolveColor(ColorRole::BorderStrong);
+    track.setAlpha(90);
+    p->setBrush(Qt::NoBrush);
+    p->setPen(QPen(track, 3.0, Qt::SolidLine, Qt::RoundCap));
+    p->drawEllipse(ringRect);
+    if (m_ringT > 0.001) {
+      p->setPen(QPen(resolveColor(m_recording ? ColorRole::Danger : ColorRole::Accent),
+                     3.0, Qt::SolidLine, Qt::RoundCap));
+      p->drawArc(ringRect, 90 * 16, static_cast<int>(std::lround(360.0 * 16.0 * m_ringT)));
+    }
+
+    QFont cf(Theme::instance().fontFamily());
+    cf.setPixelSize(Tokens::Type::Display);
+    cf.setWeight(QFont::DemiBold);
+    p->setFont(cf);
+    p->setPen(resolveColor(ColorRole::Text));
+    p->drawText(circle, Qt::AlignCenter, QString::number(m_sec));
+  }
+
+private:
+  int m_sec = 0;
+  qreal m_ringT = 0.0;
+  bool m_recording = false;
+};
+
+// Small painted tooltip strictly for the color picker cursor swatch (~140x36 px).
+class CaptureOverlayCanvas::ColorSwatchPill final : public QQuickPaintedItem {
+public:
+  explicit ColorSwatchPill(QQuickItem* parent = nullptr) : QQuickPaintedItem(parent) {
+    setAntialiasing(true);
+    setRenderTarget(QQuickPaintedItem::Image);
+    setFillColor(Qt::transparent);
+    setZ(15.0);
+    setVisible(false);
+  }
+
+  void setColorSample(const QColor& c, const QPointF& cursor, qreal boundsW, qreal boundsH) {
+    if (!c.isValid()) {
+      setVisible(false);
+      return;
+    }
+    m_color = c;
+    const QString hex = c.name(QColor::HexRgb).toUpper();
+    const QString rgb = QStringLiteral("rgb(%1, %2, %3)").arg(c.red()).arg(c.green()).arg(c.blue());
+    QFont hf(Theme::instance().fontFamily());
+    hf.setPixelSize(Tokens::Type::Label);
+    hf.setWeight(QFont::DemiBold);
+    QFont rf(Theme::instance().fontFamily());
+    rf.setPixelSize(Tokens::Type::Caption);
+    const qreal sw = Tokens::ControlSize::Xs;
+    const qreal tw = std::max(QFontMetricsF(hf).horizontalAdvance(hex), QFontMetricsF(rf).horizontalAdvance(rgb));
+    const qreal pw = std::ceil(Tokens::Space::Md + sw + Tokens::Space::Sm + tw + Tokens::Space::Md + 2.0);
+    const qreal ph = Tokens::ControlSize::Lg;
+    setSize(QSizeF(pw, ph));
+    qreal px = cursor.x() + Tokens::Space::Lg;
+    qreal py = cursor.y() + Tokens::Space::Lg;
+    if (px + pw + Tokens::Space::Md > boundsW) px = cursor.x() - pw - Tokens::Space::Lg;
+    if (py + ph + Tokens::Space::Md > boundsH) py = cursor.y() - ph - Tokens::Space::Lg;
+    px = std::clamp<qreal>(px, Tokens::Space::Md, std::max<qreal>(Tokens::Space::Md, boundsW - pw - Tokens::Space::Md));
+    py = std::clamp<qreal>(py, Tokens::Space::Md, std::max<qreal>(Tokens::Space::Md, boundsH - ph - Tokens::Space::Md));
+    setPosition(QPointF(px, py));
+    setVisible(true);
+    update();
+  }
+
+  void paint(QPainter* p) override {
+    if (!p || !m_color.isValid()) return;
+    p->setRenderHint(QPainter::Antialiasing, true);
+    const QRectF pill(0.5, 0.5, width() - 1.0, height() - 1.0);
+    QColor bg = resolveColor(ColorRole::PopoverBg);
+    bg.setAlpha(236);
+    p->setPen(QPen(resolveColor(ColorRole::Border), Tokens::Border::Hairline));
+    p->setBrush(bg);
+    p->drawRoundedRect(pill, Tokens::Radius::Lg, Tokens::Radius::Lg);
+
+    const qreal sw = Tokens::ControlSize::Xs;
+    const QRectF swR(Tokens::Space::Md, (height() - sw) * 0.5, sw, sw);
+    p->setPen(QPen(resolveColor(ColorRole::Border), Tokens::Border::Hairline));
+    p->setBrush(m_color);
+    p->drawEllipse(swR);
+
+    const qreal tx = swR.right() + Tokens::Space::Sm;
+    const qreal tw = std::max<qreal>(1.0, width() - tx - Tokens::Space::Md);
+    QFont hf(Theme::instance().fontFamily());
+    hf.setPixelSize(Tokens::Type::Label);
+    hf.setWeight(QFont::DemiBold);
+    p->setFont(hf);
+    p->setPen(resolveColor(ColorRole::Text));
+    p->drawText(QRectF(tx, Tokens::Space::Xs, tw, height() * 0.5),
+                Qt::AlignLeft | Qt::AlignVCenter, m_color.name(QColor::HexRgb).toUpper());
+
+    QFont rf(Theme::instance().fontFamily());
+    rf.setPixelSize(Tokens::Type::Caption);
+    p->setFont(rf);
+    p->setPen(resolveColor(ColorRole::TextMuted));
+    p->drawText(QRectF(tx, height() * 0.48, tw, height() * 0.44),
+                Qt::AlignLeft | Qt::AlignVCenter,
+                QStringLiteral("rgb(%1, %2, %3)").arg(m_color.red()).arg(m_color.green()).arg(m_color.blue()));
+  }
+
+private:
+  QColor m_color;
+};
+
+// ModeGlyphButton (tiny 42x36 painted icon button)
 ModeGlyphButton::ModeGlyphButton(CaptureMode mode, QQuickItem* parent)
     : QQuickPaintedItem(parent), m_mode(mode) {
   setAntialiasing(true);
@@ -67,7 +219,18 @@ ModeGlyphButton::ModeGlyphButton(CaptureMode mode, QQuickItem* parent)
 void ModeGlyphButton::setActive(bool active) {
   if (m_active == active) return;
   m_active = active;
-  update();
+  const qreal target = active ? 1.0 : 0.0;
+  if (Theme::instance().reduceMotion() || !window()) {
+    Motion::stop(this, "mode_btn_active");
+    m_activeT = target;
+    update();
+    return;
+  }
+  Motion::to(this, "mode_btn_active", m_activeT, target, 200, QEasingCurve::OutQuad,
+             [](ModeGlyphButton* self, qreal v) {
+               self->m_activeT = v;
+               self->update();
+             });
 }
 
 void ModeGlyphButton::paint(QPainter* p) {
@@ -78,18 +241,23 @@ void ModeGlyphButton::paint(QPainter* p) {
   const qreal pad = snapPhys(Tokens::Border::Hairline, dpr);
   const QRectF bounds = snapPhysRect(QRectF(pad, pad, width() - pad * 2.0, height() - pad * 2.0), dpr);
   const qreal pillR = bounds.height() * 0.5;
-  if (m_active) {
+  if (m_hoverT > 0.005) {
+    QColor hCol = resolveColor(ColorRole::HoverOverlay);
+    hCol.setAlphaF(hCol.alphaF() * m_hoverT * (1.0 - m_activeT));
     p->setPen(Qt::NoPen);
-    p->setBrush(resolveColor(ColorRole::SurfaceHigh));
+    p->setBrush(hCol);
     p->drawRoundedRect(bounds, pillR, pillR);
-  } else if (m_hovered) {
+  }
+  if (m_activeT > 0.005) {
+    QColor aCol = resolveColor(ColorRole::SurfaceHigh);
+    aCol.setAlphaF(aCol.alphaF() * m_activeT);
     p->setPen(Qt::NoPen);
-    p->setBrush(resolveColor(ColorRole::HoverOverlay));
+    p->setBrush(aCol);
     p->drawRoundedRect(bounds, pillR, pillR);
   }
 
-  const QColor fg = m_active ? resolveColor(ColorRole::Text) : resolveColor(ColorRole::TextSecondary);
-  const QColor bgCut = m_active ? resolveColor(ColorRole::SurfaceHigh) : resolveColor(ColorRole::PopoverBg);
+  const QColor fg = lerpColor(resolveColor(ColorRole::TextSecondary), resolveColor(ColorRole::Text), m_activeT);
+  const QColor bgCut = lerpColor(resolveColor(ColorRole::PopoverBg), resolveColor(ColorRole::SurfaceHigh), m_activeT);
 
   const qreal cx = snapPhys(width() * 0.5, dpr);
   const qreal cy = snapPhys(height() * 0.5, dpr);
@@ -134,7 +302,6 @@ void ModeGlyphButton::paint(QPainter* p) {
     }
   }
 
-  // Record dot badge in bottom-right corner for recording modes
   if (isRecordMode(m_mode)) {
     const QPointF badgeCenter(snapPhys(box.right() - 0.5, dpr), snapPhys(box.bottom() - 0.5, dpr));
     p->setPen(Qt::NoPen);
@@ -156,13 +323,31 @@ void ModeGlyphButton::itemChange(ItemChange change, const ItemChangeData& value)
 
 void ModeGlyphButton::hoverEnterEvent(QHoverEvent*) {
   m_hovered = true;
-  update();
+  if (Theme::instance().reduceMotion() || !window()) {
+    m_hoverT = 1.0;
+    update();
+  } else {
+    Motion::to(this, "mode_btn_hover", m_hoverT, 1.0, 200, QEasingCurve::OutQuad,
+               [](ModeGlyphButton* self, qreal v) {
+                 self->m_hoverT = v;
+                 self->update();
+               });
+  }
   if (m_onHover) m_onHover(true);
 }
 
 void ModeGlyphButton::hoverLeaveEvent(QHoverEvent*) {
   m_hovered = false;
-  update();
+  if (Theme::instance().reduceMotion() || !window()) {
+    m_hoverT = 0.0;
+    update();
+  } else {
+    Motion::to(this, "mode_btn_hover", m_hoverT, 0.0, 200, QEasingCurve::OutQuad,
+               [](ModeGlyphButton* self, qreal v) {
+                 self->m_hoverT = v;
+                 self->update();
+               });
+  }
   if (m_onHover) m_onHover(false);
 }
 
@@ -173,54 +358,218 @@ void ModeGlyphButton::mousePressEvent(QMouseEvent* ev) {
   }
 }
 
-// CaptureOverlayCanvas
+// CaptureOverlayCanvas (pure GPU scene-graph rects + single-upload frozen ImageItem)
 CaptureOverlayCanvas::CaptureOverlayCanvas(QQuickItem* parent)
-    : QQuickPaintedItem(parent) {
-  setAntialiasing(true);
-  setRenderTarget(QQuickPaintedItem::Image);
-  setFillColor(Qt::transparent);
-  setOpaquePainting(false);
+    : QQuickItem(parent) {
   setAcceptedMouseButtons(Qt::LeftButton);
   setAcceptHoverEvents(true);
-  connect(&Theme::instance(), &Theme::changed, this, [this]() { update(); });
+
+  m_frozenItem = ui::Img()
+      .z(0.0)
+      .fillMode(ImageItem::FillMode::Stretch)
+      .visible(false)
+      .mount(this);
+
+  m_overlayLayer = new QQuickItem(this);
+  m_overlayLayer->setZ(1.0);
+  m_overlayLayer->setOpacity(0.0);
+
+  m_scrimTop = makeRectLayer(m_overlayLayer, 1.0);
+  m_scrimBottom = makeRectLayer(m_overlayLayer, 1.0);
+  m_scrimLeft = makeRectLayer(m_overlayLayer, 1.0);
+  m_scrimRight = makeRectLayer(m_overlayLayer, 1.0);
+
+  m_selBorder = makeRectLayer(m_overlayLayer, 2.0);
+  for (auto*& h : m_handles) {
+    h = ui::HStack(m_overlayLayer)
+        .z(3.0)
+        .visible(false)
+        .curve(CornerCurve::Circular)
+        .size(kHandleRadius * 2.0, kHandleRadius * 2.0)
+        .get();
+  }
+
+  m_dimPill = ui::HStack(m_overlayLayer)
+      .z(3.0)
+      .visible(false)
+      .curve(CornerCurve::Circular)
+      .align(FlexAlign::Center)
+      .justify(FlexJustify::Center)
+      .padding(0.0, Tokens::Space::Sm)
+      .minWidth(64.0)
+      .fixedHeight(Tokens::ControlSize::Xs)
+      .fitContent()
+      .children(
+          ui::Text()
+              .font(Tokens::Type::Caption, QFont::Medium)
+              .color(ColorRole::Text)
+              .ref(m_dimLabel))
+      .get();
+
+  m_winBox = makeRectLayer(m_overlayLayer, 2.0);
+  m_winPill = ui::HStack(m_overlayLayer)
+      .z(3.0)
+      .visible(false)
+      .curve(CornerCurve::Circular)
+      .align(FlexAlign::Center)
+      .justify(FlexJustify::Center)
+      .padding(0.0, Tokens::Space::Md)
+      .minWidth(72.0)
+      .fixedHeight(Tokens::ControlSize::Sm)
+      .fitContent()
+      .children(
+          ui::Text()
+              .font(Tokens::Type::Label, QFont::Medium)
+              .color(ColorRole::Text)
+              .elide(TextElide::Right)
+              .maxLines(1)
+              .ref(m_winLabel))
+      .get();
+
+  m_screenBorder = makeRectLayer(m_overlayLayer, 2.0);
+
+  m_countdownBadge = new CountdownBadge(this);
+  m_colorPill = new ColorSwatchPill(this);
+
+  syncTheme();
+  connect(&Theme::instance(), &Theme::changed, this, [this]() {
+    syncTheme();
+    syncVisuals();
+  });
+}
+
+void CaptureOverlayCanvas::syncTheme() {
+  const QColor scrim = resolveColor(ColorRole::Scrim);
+  const QColor accent = resolveColor(ColorRole::Accent);
+  QColor pillBg = resolveColor(ColorRole::PopoverBg);
+  pillBg.setAlpha(228);
+
+  for (FlexItem* s : {m_scrimTop, m_scrimBottom, m_scrimLeft, m_scrimRight}) {
+    s->setCustomBackground(scrim, 0.0);
+  }
+  m_selBorder->setCustomBackground(Qt::transparent, 0.0);
+  m_selBorder->setCustomBorder(QColor(255, 255, 255, 240), Tokens::Border::Focus);
+  for (FlexItem* h : m_handles) {
+    h->setCustomBackground(QColor(255, 255, 255, 250), kHandleRadius);
+    h->setCustomBorder(scrim, Tokens::Border::Hairline);
+  }
+  m_dimPill->setCustomBackground(pillBg, Tokens::ControlSize::Xs * 0.5);
+  m_winPill->setCustomBackground(pillBg, Tokens::ControlSize::Sm * 0.5);
+
+  QColor winFill = accent;
+  winFill.setAlphaF(0.18);
+  m_winBox->setCustomBackground(winFill, Tokens::Radius::Lg);
+  m_winBox->setCustomBorder(accent, Tokens::Border::Ring);
+
+  m_screenBorder->setCustomBackground(Qt::transparent, 0.0);
+  m_screenBorder->setCustomBorder(
+      isRecordMode(m_mode) ? resolveColor(ColorRole::Danger) : QColor(255, 255, 255, 230),
+      Tokens::Border::Ring);
+}
+
+void CaptureOverlayCanvas::syncFrozenVisibility() {
+  if (m_frozenItem) {
+    m_frozenItem->setVisible(!isRecordMode(m_mode) && m_frozenItem->hasImage());
+  }
 }
 
 void CaptureOverlayCanvas::setMonitor(const MonitorInfo& mon) {
   m_mon = mon;
-  update();
+  syncVisuals();
 }
 
 void CaptureOverlayCanvas::setWindows(const std::vector<WindowTarget>& wins) {
   m_windows = wins;
   m_hoveredWinIdx = -1;
   m_selectedWinIdx = wins.empty() ? -1 : 0;
-  update();
+  syncVisuals();
 }
 
 void CaptureOverlayCanvas::setFrozenFrame(const QImage& frame) {
   m_frozenFrame = frame;
-  setOpaquePainting(!isRecordMode(m_mode) && !m_frozenFrame.isNull());
-  update();
+  if (m_frozenItem) {
+    m_frozenItem->setImage(frame);
+    m_frozenItem->setSize(QSizeF(width(), height()));
+  }
+  syncFrozenVisibility();
 }
 
 void CaptureOverlayCanvas::setMode(CaptureMode mode) {
+  const bool changed = (m_mode != mode);
   m_mode = mode;
-  setOpaquePainting(!isRecordMode(m_mode) && !m_frozenFrame.isNull());
+  syncFrozenVisibility();
+  syncTheme();
   if ((mode == CaptureMode::ShotRegion || mode == CaptureMode::RecordRegion) && !m_selRect.isValid()) {
     resetDefaultSelection();
   }
   updateCursorForPos(m_lastHoverPos);
-  update();
+  syncVisuals();
+  if (changed && !Theme::instance().reduceMotion() && window() && m_overlayLayer) {
+    m_overlayLayer->setOpacity(0.35);
+    Motion::toOpacity(m_overlayLayer, 1.0, 200, QEasingCurve::OutQuad);
+  }
 }
 
 void CaptureOverlayCanvas::setSelectionRect(const QRectF& r) {
   m_selRect = clampRectToBounds(r);
-  update();
+  syncVisuals();
+}
+
+void CaptureOverlayCanvas::playIntro() {
+  if (!m_overlayLayer) return;
+  Motion::stop(m_overlayLayer, "motion_opacity");
+  if (Theme::instance().reduceMotion()) {
+    m_overlayLayer->setOpacity(1.0);
+    return;
+  }
+  // GNOME screenshot.js open(): opacity 0 -> 1, 200ms OutQuad (pure GPU composite).
+  m_overlayLayer->setOpacity(0.0);
+  Motion::toOpacity(m_overlayLayer, 1.0, 200, QEasingCurve::OutQuad);
+}
+
+void CaptureOverlayCanvas::playCaptureDismiss(std::function<void()> onDone) {
+  if (!m_overlayLayer || Theme::instance().reduceMotion()) {
+    if (m_overlayLayer) {
+      Motion::stop(m_overlayLayer, "motion_opacity");
+      m_overlayLayer->setOpacity(0.0);
+    }
+    if (onDone) onDone();
+    return;
+  }
+  // GNOME screenshot.js close(): opacity 1 -> 0, 200ms OutQuad (pure GPU composite).
+  Motion::toOpacity(m_overlayLayer, 0.0, 200, QEasingCurve::OutQuad, std::move(onDone));
 }
 
 void CaptureOverlayCanvas::setCountdown(int sec) {
+  const bool ticked = (sec > 0 && sec != m_countdownSec);
   m_countdownSec = sec;
-  update();
+  Motion::stop(m_countdownBadge, "countdown_ring");
+  if (sec <= 0) {
+    if (m_countdownBadge) m_countdownBadge->setVisible(false);
+    syncVisuals();
+    return;
+  }
+  syncVisuals();
+  if (!m_countdownBadge) return;
+  if (Theme::instance().reduceMotion() || !window()) {
+    m_countdownBadge->setState(sec, 1.0, isRecordMode(m_mode));
+    return;
+  }
+  if (ticked) {
+    const bool rec = isRecordMode(m_mode);
+    m_countdownBadge->setState(sec, 1.0, rec);
+    Motion::to(m_countdownBadge, "countdown_ring", 1.0, 0.0, 980, QEasingCurve::Linear,
+               [sec, rec](CountdownBadge* badge, qreal v) {
+                 badge->setState(sec, v, rec);
+               });
+  }
+}
+
+void CaptureOverlayCanvas::setColorPickerMode(bool enabled) {
+  if (m_colorPickerMode == enabled) return;
+  m_colorPickerMode = enabled;
+  if (enabled) setCursor(Qt::CrossCursor);
+  syncVisuals();
 }
 
 std::optional<WindowTarget> CaptureOverlayCanvas::activeWindowTarget() const {
@@ -231,184 +580,184 @@ std::optional<WindowTarget> CaptureOverlayCanvas::activeWindowTarget() const {
   return std::nullopt;
 }
 
-void CaptureOverlayCanvas::paint(QPainter* p) {
-  if (!p) return;
-  p->setRenderHint(QPainter::Antialiasing, true);
+void CaptureOverlayCanvas::updateCutoutScrim(const QRectF& hole, qreal dpr) {
+  const qreal w = width();
+  const qreal h = height();
+  const QRectF s = snapPhysRect(hole.intersected(QRectF(0.0, 0.0, w, h)), dpr);
+
+  m_scrimTop->setPosition(QPointF(0.0, 0.0));
+  m_scrimTop->setSize(QSizeF(w, std::max<qreal>(0.0, s.top())));
+  m_scrimTop->setVisible(s.top() > 0.0);
+
+  m_scrimBottom->setPosition(QPointF(0.0, s.bottom()));
+  m_scrimBottom->setSize(QSizeF(w, std::max<qreal>(0.0, h - s.bottom())));
+  m_scrimBottom->setVisible(h - s.bottom() > 0.0);
+
+  m_scrimLeft->setPosition(QPointF(0.0, s.top()));
+  m_scrimLeft->setSize(QSizeF(std::max<qreal>(0.0, s.left()), s.height()));
+  m_scrimLeft->setVisible(s.left() > 0.0 && s.height() > 0.0);
+
+  m_scrimRight->setPosition(QPointF(s.right(), s.top()));
+  m_scrimRight->setSize(QSizeF(std::max<qreal>(0.0, w - s.right()), s.height()));
+  m_scrimRight->setVisible(w - s.right() > 0.0 && s.height() > 0.0);
+}
+
+void CaptureOverlayCanvas::syncVisuals() {
+  const qreal w = width();
+  const qreal h = height();
+  if (w <= 0.0 || h <= 0.0) return;
 
   const qreal dpr = effectiveDpr(this);
-  const qreal halfPx = 0.5 / dpr;
-  const QRectF full(0.0, 0.0, width(), height());
+  if (m_frozenItem) m_frozenItem->setSize(QSizeF(w, h));
+  if (m_overlayLayer) m_overlayLayer->setSize(QSizeF(w, h));
 
-  // Render crisp frozen screenshot background for screenshot modes (keeps hover menus & tooltips frozen,
-  // eliminates race with compositor layer fade-out).
-  if (!isRecordMode(m_mode) && !m_frozenFrame.isNull()) {
-    p->save();
-    p->setRenderHint(QPainter::SmoothPixmapTransform, true);
-    p->drawImage(full, m_frozenFrame);
-    p->restore();
+  auto hideAll = [this]() {
+    for (FlexItem* r : {m_scrimTop, m_scrimBottom, m_scrimLeft, m_scrimRight,
+                        m_selBorder, m_dimPill, m_winBox, m_winPill, m_screenBorder}) {
+      r->setVisible(false);
+    }
+    for (FlexItem* handle : m_handles) handle->setVisible(false);
+  };
+  hideAll();
+
+  if (m_colorPickerMode) {
+    if (m_colorPill && m_hasHover && m_sampledColor.isValid()) {
+      m_colorPill->setColorSample(m_sampledColor, m_lastHoverPos, w, h);
+    } else if (m_colorPill) {
+      m_colorPill->setVisible(false);
+    }
+    return;
   }
-
-  const QColor scrimColor = resolveColor(ColorRole::Scrim);
-  const QColor accent = resolveColor(ColorRole::Accent);
+  if (m_colorPill) m_colorPill->setVisible(false);
 
   if (m_mode == CaptureMode::ShotRegion || m_mode == CaptureMode::RecordRegion) {
-    if (!m_selRect.isValid() && width() > 64.0 && height() > 64.0) {
-      resetDefaultSelection();
-    }
+    if (!m_selRect.isValid() && w > 64.0 && h > 64.0) resetDefaultSelection();
     const QRectF sr = snapPhysRect(m_selRect.normalized(), dpr);
-    // Dim everything OUTSIDE the selection marquee
-    QPainterPath mask;
-    mask.addRect(full);
-    mask.addRect(sr);
-    mask.setFillRule(Qt::OddEvenFill);
-    p->fillPath(mask, scrimColor);
+    updateCutoutScrim(sr, dpr);
 
-    // Crisp dashed selection border (dark backing + white dashes) snapped to physical pixels
-    const QRectF strokeR = sr.adjusted(halfPx, halfPx, -halfPx, -halfPx);
-    p->setBrush(Qt::NoBrush);
-    p->setPen(QPen(scrimColor, Tokens::Border::Focus, Qt::SolidLine));
-    p->drawRect(strokeR);
-    QPen dashPen(QColor(255, 255, 255, 235), 1.35, Qt::CustomDashLine);
-    dashPen.setDashPattern({4.0, 3.0});
-    p->setPen(dashPen);
-    p->drawRect(strokeR);
+    m_selBorder->setPosition(sr.topLeft());
+    m_selBorder->setSize(sr.size());
+    m_selBorder->setVisible(true);
 
-    // 8 crisp white circular handles (4 corners + 4 midpoints)
     if (m_countdownSec <= 0) {
-      for (const QPointF& h : handleCenters(sr)) {
-        const QPointF snappedH(snapPhys(h.x(), dpr), snapPhys(h.y(), dpr));
-        p->setPen(QPen(scrimColor, Tokens::Border::Hairline));
-        p->setBrush(QColor(255, 255, 255, 248));
-        p->drawEllipse(snappedH, kHandleRadius, kHandleRadius);
+      const auto centers = handleCenters(sr);
+      for (int i = 0; i < 8; ++i) {
+        const QPointF c = centers[static_cast<std::size_t>(i)];
+        m_handles[static_cast<std::size_t>(i)]->setPosition(
+            QPointF(snapPhys(c.x() - kHandleRadius, dpr), snapPhys(c.y() - kHandleRadius, dpr)));
+        m_handles[static_cast<std::size_t>(i)]->setVisible(true);
       }
 
-      // Borderless tonal dimension readout pill above top-left corner
       const QString dimText = QStringLiteral("%1 × %2")
           .arg(static_cast<int>(std::round(sr.width())))
           .arg(static_cast<int>(std::round(sr.height())));
-      QFont f(Theme::instance().fontFamily());
-      f.setPixelSize(Tokens::Type::Caption);
-      f.setWeight(QFont::Medium);
-      const QFontMetricsF fm(f);
-      const qreal pw = snapPhys(fm.horizontalAdvance(dimText) + Tokens::Space::Lg, dpr);
+      m_dimLabel->setText(dimText);
+      const QSizeF sz = m_dimPill->fitContentNow();
+      const qreal pw = std::max<qreal>(64.0, sz.width());
       const qreal ph = Tokens::ControlSize::Xs;
       qreal px = sr.left();
       qreal py = sr.top() - ph - Tokens::Space::Sm;
       if (py < Tokens::Space::Md) py = sr.top() + Tokens::Space::Sm;
-      px = std::clamp<qreal>(px, Tokens::Space::Md, std::max<qreal>(Tokens::Space::Md, width() - pw - Tokens::Space::Md));
-      const QRectF pill = snapPhysRect(QRectF(px, py, pw, ph), dpr);
-      QColor pillBg = resolveColor(ColorRole::PopoverBg);
-      pillBg.setAlpha(224);
-      p->setPen(Qt::NoPen);
-      p->setBrush(pillBg);
-      p->drawRoundedRect(pill, pill.height() * 0.5, pill.height() * 0.5);
-      p->setFont(f);
-      p->setPen(resolveColor(ColorRole::Text));
-      p->drawText(pill, Qt::AlignCenter, dimText);
+      px = std::clamp<qreal>(px, Tokens::Space::Md, std::max<qreal>(Tokens::Space::Md, w - pw - Tokens::Space::Md));
+      m_dimPill->setPosition(QPointF(snapPhys(px, dpr), snapPhys(py, dpr)));
+      if (!qFuzzyCompare(m_dimPill->width(), pw) || !qFuzzyCompare(m_dimPill->height(), ph)) {
+        m_dimPill->setSize(QSizeF(pw, ph));
+        m_dimPill->relayout(true);
+      }
+      m_dimPill->setVisible(true);
     }
   } else if (m_mode == CaptureMode::ShotWindow) {
     const int idx = (m_hoveredWinIdx >= 0) ? m_hoveredWinIdx : m_selectedWinIdx;
     if (idx >= 0 && idx < static_cast<int>(m_windows.size())) {
-      const auto& w = m_windows[static_cast<std::size_t>(idx)];
-      const QRectF wr = snapPhysRect(windowRectLocal(w).intersected(full), dpr);
-      QPainterPath mask;
-      mask.addRect(full);
-      mask.addRoundedRect(wr, Tokens::Radius::Lg, Tokens::Radius::Lg);
-      mask.setFillRule(Qt::OddEvenFill);
-      p->fillPath(mask, scrimColor);
+      const auto& win = m_windows[static_cast<std::size_t>(idx)];
+      const QRectF wr = snapPhysRect(windowRectLocal(win).intersected(QRectF(0.0, 0.0, w, h)), dpr);
+      updateCutoutScrim(wr, dpr);
 
-      p->setBrush(Qt::NoBrush);
-      p->setPen(QPen(accent, Tokens::Border::Ring));
-      const qreal inset = snapPhys(Tokens::Border::Hairline, dpr);
-      p->drawRoundedRect(wr.adjusted(inset, inset, -inset, -inset), Tokens::Radius::Lg, Tokens::Radius::Lg);
+      m_winBox->setPosition(wr.topLeft());
+      m_winBox->setSize(wr.size());
+      m_winBox->setVisible(true);
 
       if (m_countdownSec <= 0) {
-        const QString label = QString::fromStdString(w.title.empty() ? w.appClass : w.title);
+        const QString title = QString::fromStdString(win.title.empty() ? win.appClass : win.title);
         QFont f(Theme::instance().fontFamily());
         f.setPixelSize(Tokens::Type::Label);
         f.setWeight(QFont::Medium);
-        const QFontMetricsF fm(f);
-        const QString elided = fm.elidedText(label, Qt::ElideRight, 320.0);
-        const qreal pw = snapPhys(fm.horizontalAdvance(elided) + Tokens::Space::Xl, dpr);
+        const QString elided = QFontMetricsF(f).elidedText(title, Qt::ElideRight, 320.0);
+        m_winLabel->setText(elided);
+        const QSizeF sz = m_winPill->fitContentNow();
+        const qreal pw = std::clamp<qreal>(sz.width(), 72.0, 344.0);
         const qreal ph = Tokens::ControlSize::Sm;
-        const qreal maxX = std::max<qreal>(Tokens::Space::Md, width() - pw - Tokens::Space::Md);
-        const qreal maxY = std::max<qreal>(Tokens::Space::Md, height() - ph - Tokens::Space::Hero * 3.0);
-        const QRectF pill = snapPhysRect(
-            QRectF(std::clamp<qreal>(wr.center().x() - pw * 0.5, Tokens::Space::Md, maxX),
-                   std::clamp<qreal>(wr.top() + Tokens::Space::Md, Tokens::Space::Md, maxY),
-                   pw, ph),
-            dpr);
-        QColor pillBg = resolveColor(ColorRole::PopoverBg);
-        pillBg.setAlpha(232);
-        p->setPen(Qt::NoPen);
-        p->setBrush(pillBg);
-        p->drawRoundedRect(pill, pill.height() * 0.5, pill.height() * 0.5);
-        p->setFont(f);
-        p->setPen(resolveColor(ColorRole::Text));
-        p->drawText(pill, Qt::AlignCenter, elided);
+        const qreal maxX = std::max<qreal>(Tokens::Space::Md, w - pw - Tokens::Space::Md);
+        const qreal maxY = std::max<qreal>(Tokens::Space::Md, h - ph - Tokens::Space::Hero * 3.0);
+        m_winPill->setPosition(QPointF(
+            snapPhys(std::clamp<qreal>(wr.center().x() - pw * 0.5, Tokens::Space::Md, maxX), dpr),
+            snapPhys(std::clamp<qreal>(wr.top() + Tokens::Space::Md, Tokens::Space::Md, maxY), dpr)));
+        if (!qFuzzyCompare(m_winPill->width(), pw) || !qFuzzyCompare(m_winPill->height(), ph)) {
+          m_winPill->setSize(QSizeF(pw, ph));
+          m_winPill->relayout(true);
+        }
+        m_winPill->setVisible(true);
       }
     } else {
-      QColor softScrim = scrimColor;
-      softScrim.setAlpha(std::max(1, scrimColor.alpha() / 2));
-      p->fillRect(full, softScrim);
+      m_scrimTop->setPosition(QPointF(0.0, 0.0));
+      m_scrimTop->setSize(QSizeF(w, h));
+      m_scrimTop->setVisible(true);
     }
   } else {
-    // Entire Screen (ShotScreen / RecordScreen): subtle luminous accent border frame
-    p->setBrush(Qt::NoBrush);
-    QColor edge = (m_mode == CaptureMode::RecordScreen) ? resolveColor(ColorRole::Danger) : accent;
-    edge.setAlpha(180);
-    p->setPen(QPen(edge, Tokens::Border::Ring + Tokens::Border::Hairline));
-    const qreal inset = snapPhys(Tokens::Border::Focus, dpr);
-    p->drawRect(full.adjusted(inset, inset, -inset, -inset));
+    m_screenBorder->setPosition(QPointF(0.0, 0.0));
+    m_screenBorder->setSize(QSizeF(w, h));
+    m_screenBorder->setVisible(true);
   }
 
-  // Borderless countdown badge centered inside target
-  if (m_countdownSec > 0) {
-    const QPointF center = (m_mode == CaptureMode::ShotRegion || m_mode == CaptureMode::RecordRegion)
-        ? m_selRect.center()
-        : full.center();
-    const qreal half = kCountdownDiameter * 0.5;
-    const QRectF circle = snapPhysRect(
-        QRectF(center.x() - half, center.y() - half, kCountdownDiameter, kCountdownDiameter), dpr);
-    QColor bg = resolveColor(ColorRole::PopoverBg);
-    bg.setAlpha(230);
-    p->setPen(Qt::NoPen);
-    p->setBrush(bg);
-    p->drawEllipse(circle);
-    QFont cf(Theme::instance().fontFamily());
-    cf.setPixelSize(Tokens::Type::Display);
-    cf.setWeight(QFont::DemiBold);
-    p->setFont(cf);
-    p->setPen(resolveColor(ColorRole::Text));
-    p->drawText(circle, Qt::AlignCenter, QString::number(m_countdownSec));
+  if (m_countdownBadge) {
+    if (m_countdownSec > 0) {
+      const QPointF center = (m_mode == CaptureMode::ShotRegion || m_mode == CaptureMode::RecordRegion)
+          ? m_selRect.center()
+          : QPointF(w * 0.5, h * 0.5);
+      m_countdownBadge->setPosition(QPointF(center.x() - kCountdownDiameter * 0.5,
+                                            center.y() - kCountdownDiameter * 0.5));
+      m_countdownBadge->setVisible(true);
+    } else {
+      m_countdownBadge->setVisible(false);
+    }
   }
 }
 
 void CaptureOverlayCanvas::itemChange(ItemChange change, const ItemChangeData& value) {
-  QQuickPaintedItem::itemChange(change, value);
-  if (change == ItemDevicePixelRatioHasChanged || change == ItemSceneChange) update();
+  QQuickItem::itemChange(change, value);
+  if (change == ItemDevicePixelRatioHasChanged || change == ItemSceneChange) syncVisuals();
 }
 
 void CaptureOverlayCanvas::geometryChange(const QRectF& newGeo, const QRectF& oldGeo) {
-  QQuickPaintedItem::geometryChange(newGeo, oldGeo);
+  QQuickItem::geometryChange(newGeo, oldGeo);
   if (newGeo.width() > 64.0 && newGeo.height() > 64.0) {
-    if (!m_selRect.isValid()) {
-      resetDefaultSelection();
-    } else {
-      m_selRect = clampRectToBounds(m_selRect);
-    }
+    if (!m_selRect.isValid()) resetDefaultSelection();
+    else m_selRect = clampRectToBounds(m_selRect);
   }
-  update();
+  syncVisuals();
 }
 
 void CaptureOverlayCanvas::hoverMoveEvent(QHoverEvent* ev) {
   if (!ev) return;
   m_lastHoverPos = ev->position();
+  m_hasHover = true;
+  if (m_colorPickerMode) {
+    setCursor(Qt::CrossCursor);
+    if (!m_frozenFrame.isNull() && width() > 0.0 && height() > 0.0) {
+      const int ix = std::clamp(static_cast<int>(std::lround(m_lastHoverPos.x() * m_frozenFrame.width() / width())),
+                                0, m_frozenFrame.width() - 1);
+      const int iy = std::clamp(static_cast<int>(std::lround(m_lastHoverPos.y() * m_frozenFrame.height() / height())),
+                                0, m_frozenFrame.height() - 1);
+      m_sampledColor = m_frozenFrame.pixelColor(ix, iy);
+    }
+    syncVisuals();
+    return;
+  }
   if (m_mode == CaptureMode::ShotWindow) {
     const int hit = hitTestWindow(m_lastHoverPos);
     if (hit != m_hoveredWinIdx) {
       m_hoveredWinIdx = hit;
-      update();
+      syncVisuals();
     }
     setCursor(hit >= 0 ? Qt::PointingHandCursor : Qt::ArrowCursor);
     return;
@@ -419,12 +768,24 @@ void CaptureOverlayCanvas::hoverMoveEvent(QHoverEvent* ev) {
 void CaptureOverlayCanvas::mousePressEvent(QMouseEvent* ev) {
   if (!ev || ev->button() != Qt::LeftButton || m_countdownSec > 0) return;
   const QPointF pt = ev->position();
+  if (m_colorPickerMode) {
+    if (!m_frozenFrame.isNull() && width() > 0.0 && height() > 0.0) {
+      const int ix = std::clamp(static_cast<int>(std::lround(pt.x() * m_frozenFrame.width() / width())),
+                                0, m_frozenFrame.width() - 1);
+      const int iy = std::clamp(static_cast<int>(std::lround(pt.y() * m_frozenFrame.height() / height())),
+                                0, m_frozenFrame.height() - 1);
+      m_sampledColor = m_frozenFrame.pixelColor(ix, iy);
+      if (m_onColorPicked) m_onColorPicked(m_sampledColor);
+    }
+    ev->accept();
+    return;
+  }
   if (m_mode == CaptureMode::ShotWindow) {
     const int hit = hitTestWindow(pt);
     if (hit >= 0) {
       m_selectedWinIdx = hit;
       m_hoveredWinIdx = hit;
-      update();
+      syncVisuals();
       if (m_onWindowPicked) m_onWindowPicked();
     }
     ev->accept();
@@ -438,16 +799,11 @@ void CaptureOverlayCanvas::mousePressEvent(QMouseEvent* ev) {
   m_dragStart = pt;
   m_dragOrigRect = m_selRect;
   m_dragHandle = hitTestHandle(pt, m_selRect);
-  if (m_dragHandle >= 0) {
-    m_dragKind = DragKind::Resize;
-  } else if (m_selRect.contains(pt)) {
-    m_dragKind = DragKind::Move;
-  } else {
-    m_dragKind = DragKind::NewRect;
-    m_selRect = QRectF(pt, pt);
-  }
+  m_dragKind = (m_dragHandle >= 0) ? DragKind::Resize
+      : (m_selRect.contains(pt) ? DragKind::Move : DragKind::NewRect);
+  if (m_dragKind == DragKind::NewRect) m_selRect = QRectF(pt, pt);
   ev->accept();
-  update();
+  syncVisuals();
 }
 
 void CaptureOverlayCanvas::mouseMoveEvent(QMouseEvent* ev) {
@@ -466,7 +822,7 @@ void CaptureOverlayCanvas::mouseMoveEvent(QMouseEvent* ev) {
     m_selRect = applyHandleResize(m_dragOrigRect, m_dragHandle, pt);
   }
   if (m_onSelChanged) m_onSelChanged(m_selRect);
-  update();
+  syncVisuals();
 }
 
 void CaptureOverlayCanvas::mouseReleaseEvent(QMouseEvent*) {
@@ -476,7 +832,7 @@ void CaptureOverlayCanvas::mouseReleaseEvent(QMouseEvent*) {
   m_dragKind = DragKind::None;
   m_dragHandle = -1;
   if (m_onSelChanged) m_onSelChanged(m_selRect);
-  update();
+  syncVisuals();
 }
 
 void CaptureOverlayCanvas::mouseDoubleClickEvent(QMouseEvent* ev) {
@@ -574,4 +930,4 @@ void CaptureOverlayCanvas::updateCursorForPos(const QPointF& pt) {
   setCursor(m_selRect.contains(pt) ? Qt::SizeAllCursor : Qt::CrossCursor);
 }
 
-} // namespace lerpos::capture
+} // namespace lerp::capture

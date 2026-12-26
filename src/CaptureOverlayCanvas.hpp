@@ -5,6 +5,7 @@
 
 #include <QImage>
 #include <QPointF>
+#include <QQuickItem>
 #include <QQuickPaintedItem>
 #include <QRectF>
 #include <QString>
@@ -18,11 +19,17 @@ class QHoverEvent;
 class QMouseEvent;
 class QPainter;
 
-namespace lerpos::capture {
+namespace lerp::kit {
+class FlexItem;
+class ImageItem;
+class Label;
+} // namespace lerp::kit
+
+namespace lerp::capture {
 
 // Domain-specific overlay geometry constants
 inline constexpr qreal kModeBtnWidth = 42.0;
-inline constexpr qreal kHandleRadius = 4.2;
+inline constexpr qreal kHandleRadius = 4.5;
 inline constexpr qreal kHandleHitRadiusSq = 144.0; // 12 dp hit radius
 inline constexpr qreal kMinSelSpan = 24.0;
 inline constexpr qreal kCountdownDiameter = 88.0;
@@ -51,7 +58,7 @@ qreal effectiveDpr(const QQuickItem* item) noexcept;
 qreal snapPhys(qreal v, qreal dpr) noexcept;
 QRectF snapPhysRect(const QRectF& r, qreal dpr) noexcept;
 
-// Crisp HiDPI Vector Mode Glyph Button
+// Crisp HiDPI Vector Mode Glyph Button (tiny 42x36 item)
 class ModeGlyphButton final : public QQuickPaintedItem {
 public:
   explicit ModeGlyphButton(CaptureMode mode, QQuickItem* parent = nullptr);
@@ -72,12 +79,17 @@ private:
   CaptureMode m_mode;
   bool m_active = false;
   bool m_hovered = false;
+  qreal m_activeT = 0.0;
+  qreal m_hoverT = 0.0;
   std::function<void()> m_onClick;
   std::function<void(bool)> m_onHover;
 };
 
-// Transparent Fullscreen Selection Overlay (Draws scrim, marquee, handles & badges)
-class CaptureOverlayCanvas final : public QQuickPaintedItem {
+// GPU-composited fullscreen selection overlay.
+// Frozen frame sits in a single-upload lerp::kit::ImageItem; scrim, marquee, handles,
+// window highlight, screen border, and GNOME Flashspot are pure GPU scene-graph rects
+// (zero fullscreen CPU rasterization or per-frame texture uploads).
+class CaptureOverlayCanvas final : public QQuickItem {
 public:
   explicit CaptureOverlayCanvas(QQuickItem* parent = nullptr);
 
@@ -87,6 +99,9 @@ public:
   void setMode(CaptureMode mode);
   void setSelectionRect(const QRectF& r);
   void setCountdown(int sec);
+  void setColorPickerMode(bool enabled);
+  void playIntro();
+  void playCaptureDismiss(std::function<void()> onDone);
 
   [[nodiscard]] QRectF selectionRect() const noexcept { return m_selRect; }
   [[nodiscard]] std::optional<WindowTarget> activeWindowTarget() const;
@@ -94,8 +109,7 @@ public:
   void setOnDoubleClickCapture(std::function<void()> cb) { m_onDoubleClick = std::move(cb); }
   void setOnWindowPicked(std::function<void()> cb) { m_onWindowPicked = std::move(cb); }
   void setOnSelectionChanged(std::function<void(const QRectF&)> cb) { m_onSelChanged = std::move(cb); }
-
-  void paint(QPainter* p) override;
+  void setOnColorPicked(std::function<void(QColor)> cb) { m_onColorPicked = std::move(cb); }
 
 protected:
   void itemChange(ItemChange change, const ItemChangeData& value) override;
@@ -107,8 +121,14 @@ protected:
   void mouseDoubleClickEvent(QMouseEvent* ev) override;
 
 private:
+  class CountdownBadge;
+  class ColorSwatchPill;
   enum class DragKind { None, Move, Resize, NewRect };
 
+  void syncVisuals();
+  void syncTheme();
+  void syncFrozenVisibility();
+  void updateCutoutScrim(const QRectF& hole, qreal dpr);
   QRectF defaultSelectionRect() const;
   void resetDefaultSelection();
   QPointF clampPoint(const QPointF& pt) const;
@@ -119,6 +139,24 @@ private:
   static int hitTestHandle(const QPointF& pt, const QRectF& r);
   QRectF applyHandleResize(QRectF r, int h, const QPointF& pt) const;
   void updateCursorForPos(const QPointF& pt);
+
+  // GPU scene-graph layers
+  lerp::kit::ImageItem* m_frozenItem = nullptr;
+  QQuickItem* m_overlayLayer = nullptr;
+  lerp::kit::FlexItem* m_scrimTop = nullptr;
+  lerp::kit::FlexItem* m_scrimBottom = nullptr;
+  lerp::kit::FlexItem* m_scrimLeft = nullptr;
+  lerp::kit::FlexItem* m_scrimRight = nullptr;
+  lerp::kit::FlexItem* m_selBorder = nullptr;
+  std::array<lerp::kit::FlexItem*, 8> m_handles{};
+  lerp::kit::FlexItem* m_dimPill = nullptr;
+  lerp::kit::Label* m_dimLabel = nullptr;
+  lerp::kit::FlexItem* m_winBox = nullptr;
+  lerp::kit::FlexItem* m_winPill = nullptr;
+  lerp::kit::Label* m_winLabel = nullptr;
+  lerp::kit::FlexItem* m_screenBorder = nullptr;
+  CountdownBadge* m_countdownBadge = nullptr;
+  ColorSwatchPill* m_colorPill = nullptr;
 
   MonitorInfo m_mon;
   std::vector<WindowTarget> m_windows;
@@ -132,10 +170,14 @@ private:
   QPointF m_dragStart;
   QRectF m_dragOrigRect;
   QPointF m_lastHoverPos;
+  bool m_hasHover = false;
+  bool m_colorPickerMode = false;
+  QColor m_sampledColor;
   int m_countdownSec = 0;
   std::function<void()> m_onDoubleClick;
   std::function<void()> m_onWindowPicked;
   std::function<void(const QRectF&)> m_onSelChanged;
+  std::function<void(QColor)> m_onColorPicked;
 };
 
-} // namespace lerpos::capture
+} // namespace lerp::capture
