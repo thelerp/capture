@@ -60,6 +60,14 @@ void setNonBlocking(int fd) {
   }
 }
 
+inline bool isWouldBlock(int err) noexcept {
+#if EAGAIN == EWOULDBLOCK
+  return err == EAGAIN;
+#else
+  return err == EAGAIN || err == EWOULDBLOCK;
+#endif
+}
+
 bool isExecutableFile(const std::string& path) {
   struct stat st{};
   return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && ::access(path.c_str(), X_OK) == 0;
@@ -202,7 +210,7 @@ SubprocessResult runProcess(const std::string& binPath,
             inWritten += static_cast<std::size_t>(n);
           } else if (n < 0 && errno == EINTR) {
             continue;
-          } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+          } else if (n < 0 && isWouldBlock(errno)) {
             break;
           } else {
             ::close(inFd);
@@ -232,7 +240,7 @@ SubprocessResult runProcess(const std::string& binPath,
           break;
         } else if (errno == EINTR) {
           continue;
-        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        } else if (isWouldBlock(errno)) {
           break;
         } else {
           ::close(outFd);
@@ -257,7 +265,7 @@ SubprocessResult runProcess(const std::string& binPath,
           break;
         } else if (errno == EINTR) {
           continue;
-        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        } else if (isWouldBlock(errno)) {
           break;
         } else {
           ::close(errFd);
